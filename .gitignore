@@ -1,0 +1,35 @@
+# macOS
+.DS_Store
+
+# Python venv
+.venv/
+venv/
+env/
+
+# Local env files / secrets
+.env
+.env.*
+!.env.example
+!env.example
+
+# Rust
+target/
+
+# IDE
+.vscode/
+.idea/
+
+# Runtime/replay artifacts
+**/replay_out/
+**/*_out/
+**/*trades*.csv
+**/summary.json
+**/parity_report.json
+**/*.log
+.local/
+
+# OS / editor metadata
+**/.DS_Store
+**/Thumbs.db
+**/.idea/
+**/.vscode/
