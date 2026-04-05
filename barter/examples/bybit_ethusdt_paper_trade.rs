@@ -63,7 +63,7 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use smol_str::SmolStr;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     fs::{self, File, OpenOptions},
     io::Write,
@@ -90,13 +90,326 @@ const DEFAULT_INITIAL_USDT: Decimal = dec!(100000);
 const DEFAULT_NOTIONAL_USDT: Decimal = dec!(1000);
 const DEFAULT_POLL_SECS: u64 = 5;
 const DEFAULT_BOOTSTRAP_LIMIT: usize = 128;
+const DEFAULT_HEALTH_HEARTBEAT_SECS: u64 = 30;
+const DEFAULT_MARKET_STALE_ERROR_THRESHOLD: u64 = 3;
+const DEFAULT_EXIT_RETRY_MAX_ATTEMPTS: u32 = 3;
+const DEFAULT_EXIT_RETRY_BASE_BACKOFF_MS: u64 = 1_000;
 const MOCK_FEE_FRACTION: Decimal = dec!(0.0004);
 const RISK_FREE_RETURN: Decimal = dec!(0.05);
+const BYBIT_TESTNET_BASE_URL: &str = "https://api-testnet.bybit.com";
+const BYBIT_DEMO_BASE_URL: &str = "https://api-demo.bybit.com";
+const BYBIT_LIVE_BASE_URL: &str = "https://api.bybit.com";
+const BYBIT_MARKET_MAINNET_BASE_URL: &str = "https://api.bybit.com";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExecutionMode {
     Mock,
     BybitTestnet,
+    BybitDemo,
+    BybitLive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupProfile {
+    StrictFlatFailFast,
+    PreliveBlockIfNotFlat,
+    DevAdoptObserve,
+}
+
+impl StartupProfile {
+    fn from_env() -> Result<Self, BoxError> {
+        match std::env::var("ETH_BO_STARTUP_PROFILE")
+            .unwrap_or_else(|_| "prelive_block_if_not_flat".to_owned())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "strict_flat_fail_fast" | "strict" => Ok(Self::StrictFlatFailFast),
+            "prelive_block_if_not_flat" | "prelive" => Ok(Self::PreliveBlockIfNotFlat),
+            "dev_adopt_observe" | "dev" => Ok(Self::DevAdoptObserve),
+            other => Err(std::io::Error::other(format!(
+                "unsupported ETH_BO_STARTUP_PROFILE='{other}', expected strict_flat_fail_fast|prelive_block_if_not_flat|dev_adopt_observe"
+            ))
+            .into()),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::StrictFlatFailFast => "strict_flat_fail_fast",
+            Self::PreliveBlockIfNotFlat => "prelive_block_if_not_flat",
+            Self::DevAdoptObserve => "dev_adopt_observe",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ProtectionReason {
+    MarketDataStale,
+    ExecutionDegraded,
+    ExitRetryInProgress,
+    ExitRetryExhausted,
+}
+
+impl ProtectionReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::MarketDataStale => "MARKET_DATA_STALE",
+            Self::ExecutionDegraded => "EXECUTION_DEGRADED",
+            Self::ExitRetryInProgress => "EXIT_RETRY_IN_PROGRESS",
+            Self::ExitRetryExhausted => "EXIT_RETRY_EXHAUSTED",
+        }
+    }
+
+    fn policy(self) -> EffectiveTradingPolicy {
+        match self {
+            Self::MarketDataStale => EffectiveTradingPolicy::NoNewEntries,
+            Self::ExecutionDegraded | Self::ExitRetryInProgress => EffectiveTradingPolicy::CloseOnly,
+            Self::ExitRetryExhausted => EffectiveTradingPolicy::ManualInterventionRequired,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EffectiveTradingPolicy {
+    AllowAll,
+    NoNewEntries,
+    CloseOnly,
+    ManualInterventionRequired,
+}
+
+impl EffectiveTradingPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AllowAll => "ALLOW_ALL",
+            Self::NoNewEntries => "NO_NEW_ENTRIES",
+            Self::CloseOnly => "CLOSE_ONLY",
+            Self::ManualInterventionRequired => "MANUAL_INTERVENTION_REQUIRED",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ProtectionSnapshot {
+    active_reasons: Vec<&'static str>,
+    effective_policy: EffectiveTradingPolicy,
+    primary_reason: Option<&'static str>,
+}
+
+#[derive(Debug)]
+struct ProtectionState {
+    active_reasons: HashSet<ProtectionReason>,
+    activated_at: HashMap<ProtectionReason, DateTime<Utc>>,
+    effective_policy: EffectiveTradingPolicy,
+    primary_reason: Option<ProtectionReason>,
+}
+
+impl Default for ProtectionState {
+    fn default() -> Self {
+        Self {
+            active_reasons: HashSet::new(),
+            activated_at: HashMap::new(),
+            effective_policy: EffectiveTradingPolicy::AllowAll,
+            primary_reason: None,
+        }
+    }
+}
+
+impl ProtectionState {
+    fn recompute(&mut self) {
+        let mut reasons: Vec<_> = self.active_reasons.iter().copied().collect();
+        reasons.sort_by(|a, b| {
+            let policy_cmp = a.policy().cmp(&b.policy());
+            if policy_cmp != std::cmp::Ordering::Equal {
+                return policy_cmp;
+            }
+            let a_ts = self.activated_at.get(a).copied();
+            let b_ts = self.activated_at.get(b).copied();
+            a_ts.cmp(&b_ts)
+        });
+        let primary = reasons.last().copied();
+        self.primary_reason = primary;
+        self.effective_policy = primary
+            .map(ProtectionReason::policy)
+            .unwrap_or(EffectiveTradingPolicy::AllowAll);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SharedProtection {
+    inner: Arc<Mutex<ProtectionState>>,
+}
+
+impl SharedProtection {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ProtectionState::default())),
+        }
+    }
+
+    fn activate(&self, reason: ProtectionReason) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.active_reasons.insert(reason);
+            state.activated_at.entry(reason).or_insert_with(Utc::now);
+            state.recompute();
+        }
+    }
+
+    fn clear(&self, reason: ProtectionReason) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.active_reasons.remove(&reason);
+            state.activated_at.remove(&reason);
+            state.recompute();
+        }
+    }
+
+    fn snapshot(&self) -> ProtectionSnapshot {
+        let Ok(state) = self.inner.lock() else {
+            return ProtectionSnapshot {
+                active_reasons: vec!["MUTEX_POISONED"],
+                effective_policy: EffectiveTradingPolicy::ManualInterventionRequired,
+                primary_reason: Some("MUTEX_POISONED"),
+            };
+        };
+        let mut reasons: Vec<_> = state
+            .active_reasons
+            .iter()
+            .copied()
+            .map(ProtectionReason::as_str)
+            .collect();
+        reasons.sort_unstable();
+        ProtectionSnapshot {
+            active_reasons: reasons,
+            effective_policy: state.effective_policy,
+            primary_reason: state.primary_reason.map(ProtectionReason::as_str),
+        }
+    }
+
+    fn effective_policy(&self) -> EffectiveTradingPolicy {
+        self.snapshot().effective_policy
+    }
+
+    fn allow_new_entries(&self) -> bool {
+        self.effective_policy() == EffectiveTradingPolicy::AllowAll
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BybitUrls {
+    execution_base_url: String,
+    market_base_url: String,
+    public_ws_url: Option<String>,
+    private_ws_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceState {
+    Starting,
+    Running,
+    ShutdownRequested,
+}
+
+impl ServiceState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::ShutdownRequested => "shutdown_requested",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct HealthState {
+    service_state: ServiceState,
+    execution_mode: ExecutionMode,
+    trading_enabled: bool,
+    market_poll_interval_secs: u64,
+    execution_base_url: Option<String>,
+    market_base_url: String,
+    last_market_poll_ok: Option<DateTime<Utc>>,
+    consecutive_market_poll_errors: u64,
+    startup_profile: StartupProfile,
+    protection: SharedProtection,
+}
+
+#[derive(Debug, Clone)]
+struct SharedHealth {
+    inner: Arc<Mutex<HealthState>>,
+}
+
+impl SharedHealth {
+    fn new(
+        execution_mode: ExecutionMode,
+        trading_enabled: bool,
+        market_poll_interval_secs: u64,
+        bybit_urls: Option<&BybitUrls>,
+        startup_profile: StartupProfile,
+        protection: SharedProtection,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HealthState {
+                service_state: ServiceState::Starting,
+                execution_mode,
+                trading_enabled,
+                market_poll_interval_secs,
+                execution_base_url: bybit_urls.map(|urls| urls.execution_base_url.clone()),
+                market_base_url: bybit_urls
+                    .map(|urls| urls.market_base_url.clone())
+                    .unwrap_or_else(|| BYBIT_MARKET_MAINNET_BASE_URL.to_owned()),
+                last_market_poll_ok: None,
+                consecutive_market_poll_errors: 0,
+                startup_profile,
+                protection,
+            })),
+        }
+    }
+
+    fn set_service_state(&self, service_state: ServiceState) {
+        if let Ok(mut health) = self.inner.lock() {
+            health.service_state = service_state;
+        }
+    }
+
+    fn mark_market_poll_ok(&self, ts: DateTime<Utc>) {
+        if let Ok(mut health) = self.inner.lock() {
+            health.last_market_poll_ok = Some(ts);
+            health.consecutive_market_poll_errors = 0;
+        }
+    }
+
+    fn mark_market_poll_error(&self) {
+        if let Ok(mut health) = self.inner.lock() {
+            health.consecutive_market_poll_errors = health.consecutive_market_poll_errors
+                .saturating_add(1);
+        }
+    }
+
+    fn log_heartbeat(&self) {
+        let Ok(health) = self.inner.lock() else {
+            warn!("Health heartbeat skipped: mutex poisoned");
+            return;
+        };
+        let last_market_poll_ok_age_sec = health
+            .last_market_poll_ok
+            .map(|ts| Utc::now().signed_duration_since(ts).num_seconds().max(0));
+        let protection = health.protection.snapshot();
+        info!(
+            service_state = health.service_state.as_str(),
+            execution_mode = health.execution_mode.as_str(),
+            startup_profile = health.startup_profile.as_str(),
+            trading_enabled = health.trading_enabled,
+            market_poll_interval_secs = health.market_poll_interval_secs,
+            execution_base_url = health.execution_base_url.as_deref().unwrap_or("n/a"),
+            market_base_url = %health.market_base_url,
+            last_market_poll_ok_age_sec = ?last_market_poll_ok_age_sec,
+            consecutive_market_poll_errors = health.consecutive_market_poll_errors,
+            effective_policy = protection.effective_policy.as_str(),
+            primary_reason = protection.primary_reason.unwrap_or("n/a"),
+            active_reasons = %protection.active_reasons.join(","),
+            "health_heartbeat_v1"
+        );
+    }
 }
 
 impl ExecutionMode {
@@ -109,8 +422,10 @@ impl ExecutionMode {
         {
             "mock" => Ok(Self::Mock),
             "bybit_testnet" | "testnet" => Ok(Self::BybitTestnet),
+            "bybit_demo" | "demo" => Ok(Self::BybitDemo),
+            "bybit_live" | "live" => Ok(Self::BybitLive),
             other => Err(std::io::Error::other(format!(
-                "unsupported ETH_BO_EXECUTION_MODE='{other}', expected mock|bybit_testnet"
+                "unsupported ETH_BO_EXECUTION_MODE='{other}', expected mock|bybit_testnet|bybit_demo|bybit_live"
             ))
             .into()),
         }
@@ -120,18 +435,70 @@ impl ExecutionMode {
         match self {
             Self::Mock => "mock",
             Self::BybitTestnet => "bybit_testnet",
+            Self::BybitDemo => "bybit_demo",
+            Self::BybitLive => "bybit_live",
         }
+    }
+
+    fn default_execution_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::Mock => None,
+            Self::BybitTestnet => Some(BYBIT_TESTNET_BASE_URL),
+            Self::BybitDemo => Some(BYBIT_DEMO_BASE_URL),
+            Self::BybitLive => Some(BYBIT_LIVE_BASE_URL),
+        }
+    }
+
+    fn default_market_base_url(self) -> &'static str {
+        match self {
+            Self::Mock | Self::BybitDemo | Self::BybitLive => BYBIT_MARKET_MAINNET_BASE_URL,
+            Self::BybitTestnet => BYBIT_TESTNET_BASE_URL,
+        }
+    }
+
+    fn is_bybit_execution(self) -> bool {
+        !matches!(self, Self::Mock)
+    }
+
+    fn allows_order_placement_in_this_stage(self) -> bool {
+        !matches!(self, Self::BybitLive)
+    }
+
+    fn load_bybit_urls(self) -> Option<BybitUrls> {
+        if !self.is_bybit_execution() {
+            return None;
+        }
+
+        let execution_base_url = env_string("BYBIT_EXECUTION_BASE_URL")
+            .unwrap_or_else(|| self.default_execution_base_url().unwrap_or_default().to_owned());
+        let market_base_url = env_string("BYBIT_MARKET_BASE_URL")
+            .unwrap_or_else(|| self.default_market_base_url().to_owned());
+        let public_ws_url = env_string("BYBIT_PUBLIC_WS_URL");
+        let private_ws_url = env_string("BYBIT_PRIVATE_WS_URL");
+
+        Some(BybitUrls {
+            execution_base_url,
+            market_base_url,
+            public_ws_url,
+            private_ws_url,
+        })
     }
 }
 
 #[derive(Debug, Clone)]
 struct ExampleConfig {
     execution_mode: ExecutionMode,
+    startup_profile: StartupProfile,
+    bybit_urls: Option<BybitUrls>,
     enable_trading_on_startup: bool,
     initial_usdt: Decimal,
     order_notional_usdt: Decimal,
     poll_interval: Duration,
     bootstrap_limit: usize,
+    health_heartbeat_interval: Duration,
+    market_stale_error_threshold: u64,
+    exit_retry_max_attempts: u32,
+    exit_retry_base_backoff: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -158,15 +525,26 @@ struct JournalRecord {
 impl ExampleConfig {
     fn from_env() -> Result<Self, BoxError> {
         let execution_mode = ExecutionMode::from_env()?;
+        let startup_profile = StartupProfile::from_env()?;
+        let bybit_urls = execution_mode.load_bybit_urls();
         let bootstrap_limit = env_usize("ETH_BO_PAPER_BOOTSTRAP_BARS", DEFAULT_BOOTSTRAP_LIMIT)
             .max(min_bootstrap_bars());
+        let enable_trading_on_startup = env_bool(
+            "ETH_BO_ENABLE_TRADING",
+            matches!(execution_mode, ExecutionMode::Mock),
+        );
+        if enable_trading_on_startup && !execution_mode.allows_order_placement_in_this_stage() {
+            return Err(std::io::Error::other(
+                "ETH_BO_EXECUTION_MODE=bybit_live is reserved in this stage; disable trading or use bybit_demo",
+            )
+            .into());
+        }
 
         Ok(Self {
             execution_mode,
-            enable_trading_on_startup: env_bool(
-                "ETH_BO_ENABLE_TRADING",
-                matches!(execution_mode, ExecutionMode::Mock),
-            ),
+            startup_profile,
+            bybit_urls,
+            enable_trading_on_startup,
             initial_usdt: env_decimal("ETH_BO_PAPER_INITIAL_USDT", DEFAULT_INITIAL_USDT),
             order_notional_usdt: env_decimal("ETH_BO_PAPER_NOTIONAL_USDT", DEFAULT_NOTIONAL_USDT),
             poll_interval: Duration::from_secs(env_u64(
@@ -174,6 +552,23 @@ impl ExampleConfig {
                 DEFAULT_POLL_SECS,
             )),
             bootstrap_limit,
+            health_heartbeat_interval: Duration::from_secs(env_u64(
+                "ETH_BO_HEALTH_HEARTBEAT_SECS",
+                DEFAULT_HEALTH_HEARTBEAT_SECS,
+            )),
+            market_stale_error_threshold: env_u64(
+                "ETH_BO_MARKET_STALE_ERROR_THRESHOLD",
+                DEFAULT_MARKET_STALE_ERROR_THRESHOLD,
+            )
+            .max(1),
+            exit_retry_max_attempts: env_u64(
+                "ETH_BO_EXIT_RETRY_MAX_ATTEMPTS",
+                u64::from(DEFAULT_EXIT_RETRY_MAX_ATTEMPTS),
+            ) as u32,
+            exit_retry_base_backoff: Duration::from_millis(env_u64(
+                "ETH_BO_EXIT_RETRY_BASE_BACKOFF_MS",
+                DEFAULT_EXIT_RETRY_BASE_BACKOFF_MS,
+            )),
         })
     }
 }
@@ -298,6 +693,8 @@ struct SessionRuntime {
     buy_stop: Decimal,
     sell_stop: Decimal,
     phase: SessionPhase,
+    exit_retry_attempts: u32,
+    next_exit_retry_after: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,10 +721,19 @@ struct BybitBoInstrumentData {
     last_price: Option<Decimal>,
     history_capacity: usize,
     journal: TradeJournal,
+    protection: SharedProtection,
+    exit_retry_max_attempts: u32,
+    exit_retry_base_backoff: Duration,
 }
 
 impl BybitBoInstrumentData {
-    fn new(bootstrap: BootstrapData, journal: TradeJournal) -> Self {
+    fn new(
+        bootstrap: BootstrapData,
+        journal: TradeJournal,
+        protection: SharedProtection,
+        exit_retry_max_attempts: u32,
+        exit_retry_base_backoff: Duration,
+    ) -> Self {
         let mut state = Self {
             closed_bars: VecDeque::with_capacity(bootstrap.history_capacity),
             active_session: None,
@@ -336,6 +742,9 @@ impl BybitBoInstrumentData {
             last_price: None,
             history_capacity: bootstrap.history_capacity,
             journal,
+            protection,
+            exit_retry_max_attempts,
+            exit_retry_base_backoff,
         };
 
         for bar in bootstrap.closed_bars {
@@ -353,6 +762,7 @@ impl BybitBoInstrumentData {
         };
 
         self.last_price = Some(bar.close);
+        self.retry_exit_if_due(event_time, &bar);
         self.maybe_arm_session(&bar);
         self.maybe_process_session_bar(&bar, event_time >= bar.close_time);
 
@@ -362,6 +772,9 @@ impl BybitBoInstrumentData {
     }
 
     fn maybe_arm_session(&mut self, bar: &BoBar) {
+        if !self.protection.allow_new_entries() {
+            return;
+        }
         if !is_session_open_bar(bar.start_time) {
             return;
         }
@@ -434,7 +847,46 @@ impl BybitBoInstrumentData {
             buy_stop,
             sell_stop,
             phase: SessionPhase::Armed,
+            exit_retry_attempts: 0,
+            next_exit_retry_after: None,
         });
+    }
+
+    fn retry_exit_if_due(&mut self, event_time: DateTime<Utc>, bar: &BoBar) {
+        let Some(session) = self.active_session.as_mut() else {
+            return;
+        };
+        let SessionPhase::InPosition { side } = session.phase else {
+            return;
+        };
+        let Some(next_retry) = session.next_exit_retry_after else {
+            return;
+        };
+        if event_time < next_retry {
+            return;
+        }
+        info!(
+            session_start = %session.session_start,
+            retry_attempt = session.exit_retry_attempts,
+            side = %side,
+            retry_price = %bar.close,
+            "Scheduling bounded exit retry after previous exit rejection"
+        );
+        self.journal.record(
+            "exit_retry_signal",
+            Some(session.session_start),
+            Some(bar.start_time),
+            Some(side),
+            Some(bar.close),
+            None,
+            Some(format!(
+                "retry_attempt={} scheduled_at={}",
+                session.exit_retry_attempts, event_time
+            )),
+        );
+        self.pending_action = Some(PendingAction::Exit { price: bar.close });
+        session.phase = SessionPhase::ExitPending { side };
+        session.next_exit_retry_after = None;
     }
 
     fn maybe_process_session_bar(&mut self, bar: &BoBar, is_final_bar: bool) {
@@ -462,6 +914,10 @@ impl BybitBoInstrumentData {
                 }
 
                 if hit_buy {
+                    if !self.protection.allow_new_entries() {
+                        self.complete_active_session();
+                        return;
+                    }
                     info!(
                         session_start = %session.session_start,
                         bar_start = %bar.start_time,
@@ -485,6 +941,10 @@ impl BybitBoInstrumentData {
                 }
 
                 if hit_sell {
+                    if !self.protection.allow_new_entries() {
+                        self.complete_active_session();
+                        return;
+                    }
                     info!(
                         session_start = %session.session_start,
                         bar_start = %bar.start_time,
@@ -663,6 +1123,8 @@ impl BybitBoInstrumentData {
             buy_stop,
             sell_stop,
             phase: SessionPhase::Armed,
+            exit_retry_attempts: 0,
+            next_exit_retry_after: None,
         });
 
         info!(
@@ -759,6 +1221,8 @@ impl<ExchangeKey, AssetKey, InstrumentKey>
                             None,
                             None,
                         );
+                        self.protection.clear(ProtectionReason::ExitRetryInProgress);
+                        self.protection.clear(ProtectionReason::ExecutionDegraded);
                         self.complete_active_session();
                     }
                     _ => {}
@@ -793,6 +1257,7 @@ impl<ExchangeKey, AssetKey, InstrumentKey>
                             Some(order.key.cid.to_string()),
                             Some(error_summary),
                         );
+                        self.protection.activate(ProtectionReason::ExecutionDegraded);
                         self.complete_active_session();
                     }
                     Some(SessionPhase::ExitPending { side }) => {
@@ -800,7 +1265,7 @@ impl<ExchangeKey, AssetKey, InstrumentKey>
                             cid = %order.key.cid,
                             side = %side,
                             error = %error_summary,
-                            "Exit order open failed, keeping position open for manual recovery"
+                            "Exit order open failed, transitioning to close-only retry workflow"
                         );
                         self.journal.record(
                             "exit_rejected",
@@ -811,8 +1276,52 @@ impl<ExchangeKey, AssetKey, InstrumentKey>
                             Some(order.key.cid.to_string()),
                             Some(error_summary),
                         );
-
                         if let Some(session) = self.active_session.as_mut() {
+                            session.exit_retry_attempts =
+                                session.exit_retry_attempts.saturating_add(1);
+                            let attempts = session.exit_retry_attempts;
+                            if attempts > self.exit_retry_max_attempts {
+                                self.protection.clear(ProtectionReason::ExitRetryInProgress);
+                                self.protection.activate(ProtectionReason::ExitRetryExhausted);
+                                self.journal.record(
+                                    "manual_intervention_required",
+                                    Some(session.session_start),
+                                    None,
+                                    Some(side),
+                                    None,
+                                    Some(order.key.cid.to_string()),
+                                    Some(format!(
+                                        "exit retry budget exhausted after {} attempts",
+                                        self.exit_retry_max_attempts
+                                    )),
+                                );
+                            } else {
+                                let multiplier = 1u128
+                                    .checked_shl(attempts.saturating_sub(1))
+                                    .unwrap_or(u128::MAX);
+                                let backoff_ms = self
+                                    .exit_retry_base_backoff
+                                    .as_millis()
+                                    .saturating_mul(multiplier)
+                                    .min(u128::from(u64::MAX)) as u64;
+                                let next_retry = Utc::now()
+                                    + ChronoDuration::milliseconds(backoff_ms as i64);
+                                session.next_exit_retry_after = Some(next_retry);
+                                self.protection.activate(ProtectionReason::ExecutionDegraded);
+                                self.protection.activate(ProtectionReason::ExitRetryInProgress);
+                                self.journal.record(
+                                    "exit_retry_scheduled",
+                                    Some(session.session_start),
+                                    None,
+                                    Some(side),
+                                    None,
+                                    Some(order.key.cid.to_string()),
+                                    Some(format!(
+                                        "attempt={} next_retry_after={} backoff_ms={}",
+                                        attempts, next_retry, backoff_ms
+                                    )),
+                                );
+                            }
                             session.phase = SessionPhase::InPosition { side };
                         }
                         self.pending_action = None;
@@ -858,6 +1367,7 @@ impl<ExchangeKey, InstrumentKey>
 struct BybitEthBoPaperStrategy {
     strategy_id: StrategyId,
     config: StrategyConfig,
+    protection: SharedProtection,
 }
 
 impl AlgoStrategy for BybitEthBoPaperStrategy {
@@ -870,10 +1380,11 @@ impl AlgoStrategy for BybitEthBoPaperStrategy {
         impl IntoIterator<Item = OrderRequestCancel<ExchangeIndex, InstrumentIndex>>,
         impl IntoIterator<Item = OrderRequestOpen<ExchangeIndex, InstrumentIndex>>,
     ) {
+        let effective_policy = self.protection.effective_policy();
         let opens = state
             .instruments
             .instruments(&InstrumentFilter::None)
-            .filter_map(|instrument_state| {
+            .filter_map(move |instrument_state| {
                 if !instrument_state.orders.0.is_empty() {
                     return None;
                 }
@@ -881,6 +1392,9 @@ impl AlgoStrategy for BybitEthBoPaperStrategy {
                 let pending = instrument_state.data.pending_action?;
                 match pending {
                     PendingAction::EnterLong { price } => {
+                        if effective_policy >= EffectiveTradingPolicy::NoNewEntries {
+                            return None;
+                        }
                         if instrument_state.position.current.is_some() {
                             return None;
                         }
@@ -895,6 +1409,9 @@ impl AlgoStrategy for BybitEthBoPaperStrategy {
                         ))
                     }
                     PendingAction::EnterShort { price } => {
+                        if effective_policy >= EffectiveTradingPolicy::NoNewEntries {
+                            return None;
+                        }
                         if instrument_state.position.current.is_some() {
                             return None;
                         }
@@ -909,6 +1426,9 @@ impl AlgoStrategy for BybitEthBoPaperStrategy {
                         ))
                     }
                     PendingAction::Exit { price } => {
+                        if effective_policy == EffectiveTradingPolicy::ManualInterventionRequired {
+                            return None;
+                        }
                         let position = instrument_state.position.current.as_ref()?;
                         Some(
                             barter::strategy::close_positions::build_ioc_market_order_to_close_position(
@@ -1034,12 +1554,26 @@ async fn main() -> Result<(), BoxError> {
     init_logging();
 
     let example = ExampleConfig::from_env()?;
+    let protection = SharedProtection::new();
+    let health = SharedHealth::new(
+        example.execution_mode,
+        example.enable_trading_on_startup,
+        example.poll_interval.as_secs(),
+        example.bybit_urls.as_ref(),
+        example.startup_profile,
+        protection.clone(),
+    );
     let journal = TradeJournal::new(example.execution_mode)?;
     let client = Client::builder()
         .user_agent("barter-rs/bybit_ethusdt_paper_trade")
         .build()?;
 
-    let bootstrap = fetch_bootstrap(&client, example.bootstrap_limit).await?;
+    let market_base_url = example
+        .bybit_urls
+        .as_ref()
+        .map(|urls| urls.market_base_url.clone())
+        .unwrap_or_else(|| BYBIT_MARKET_MAINNET_BASE_URL.to_owned());
+    let bootstrap = fetch_bootstrap(&client, &market_base_url, example.bootstrap_limit).await?;
     let bootstrap_seed = seed_recent_fingerprints(&bootstrap.closed_bars, 3);
     let strategy_config = StrategyConfig {
         order_notional_usdt: example.order_notional_usdt,
@@ -1066,16 +1600,24 @@ async fn main() -> Result<(), BoxError> {
                 fees_percent: MOCK_FEE_FRACTION,
             })]
         }
-        ExecutionMode::BybitTestnet => {
-            vec![ExecutionConfig::Bybit(
-                bybit_testnet_execution_config_from_env()?,
-            )]
+        ExecutionMode::BybitTestnet | ExecutionMode::BybitDemo | ExecutionMode::BybitLive => {
+            vec![ExecutionConfig::Bybit(bybit_execution_config_from_env(
+                example.execution_mode,
+                &example
+                    .bybit_urls
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::other("missing Bybit URL config"))?
+                    .execution_base_url,
+            )?)]
         }
     };
 
     let (market_tx, market_rx) = mpsc::unbounded_channel();
     let market_stream = UnboundedReceiverStream::new(market_rx);
     let poller_client = client.clone();
+    let poller_health = health.clone();
+    let poller_market_base_url = market_base_url.clone();
+    let poller_protection = protection.clone();
     let poller_handle = tokio::spawn(async move {
         if let Err(error) = run_bybit_kline_poller(
             poller_client,
@@ -1083,10 +1625,24 @@ async fn main() -> Result<(), BoxError> {
             market_tx,
             example.poll_interval,
             bootstrap_seed,
+            poller_market_base_url,
+            poller_health,
+            poller_protection,
+            example.market_stale_error_threshold,
         )
         .await
         {
             warn!(?error, "Bybit public poller stopped");
+        }
+    });
+    let heartbeat_health = health.clone();
+    let heartbeat_interval = example.health_heartbeat_interval;
+    let heartbeat_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(heartbeat_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            heartbeat_health.log_heartbeat();
         }
     });
 
@@ -1097,6 +1653,7 @@ async fn main() -> Result<(), BoxError> {
         BybitEthBoPaperStrategy {
             strategy_id: STRATEGY_ID.clone(),
             config: strategy_config,
+            protection: protection.clone(),
         },
         DefaultRiskManager::default(),
         market_stream,
@@ -1104,7 +1661,18 @@ async fn main() -> Result<(), BoxError> {
         {
             let bootstrap = bootstrap.clone();
             let journal = journal.clone();
-            move |_| BybitBoInstrumentData::new(bootstrap.clone(), journal.clone())
+            let protection = protection.clone();
+            let exit_retry_max_attempts = example.exit_retry_max_attempts;
+            let exit_retry_base_backoff = example.exit_retry_base_backoff;
+            move |_| {
+                BybitBoInstrumentData::new(
+                    bootstrap.clone(),
+                    journal.clone(),
+                    protection.clone(),
+                    exit_retry_max_attempts,
+                    exit_retry_base_backoff,
+                )
+            }
         },
     );
 
@@ -1123,15 +1691,37 @@ async fn main() -> Result<(), BoxError> {
             "Trading is disabled on startup. Set ETH_BO_ENABLE_TRADING=1 to allow order placement."
         );
     }
+    health.set_service_state(ServiceState::Running);
 
     info!(
         symbol = SYMBOL,
         execution_mode = example.execution_mode.as_str(),
+        startup_profile = example.startup_profile.as_str(),
+        execution_base_url = example
+            .bybit_urls
+            .as_ref()
+            .map(|urls| urls.execution_base_url.as_str())
+            .unwrap_or("n/a"),
+        market_base_url = %market_base_url,
+        bybit_public_ws_url = example
+            .bybit_urls
+            .as_ref()
+            .and_then(|urls| urls.public_ws_url.as_deref())
+            .unwrap_or("n/a"),
+        bybit_private_ws_url = example
+            .bybit_urls
+            .as_ref()
+            .and_then(|urls| urls.private_ws_url.as_deref())
+            .unwrap_or("n/a"),
         trading_enabled = example.enable_trading_on_startup,
         initial_usdt = %example.initial_usdt,
         order_notional_usdt = %example.order_notional_usdt,
         poll_interval_secs = example.poll_interval.as_secs(),
         bootstrap_bars = example.bootstrap_limit,
+        heartbeat_interval_secs = example.health_heartbeat_interval.as_secs(),
+        market_stale_error_threshold = example.market_stale_error_threshold,
+        exit_retry_max_attempts = example.exit_retry_max_attempts,
+        exit_retry_base_backoff_ms = example.exit_retry_base_backoff.as_millis(),
         journal_path = %journal.path().display(),
         "ETHUSDT BO system is running. Press Ctrl+C to stop."
     );
@@ -1139,6 +1729,8 @@ async fn main() -> Result<(), BoxError> {
     signal::ctrl_c().await?;
     info!("Ctrl+C received, shutting down paper-trade system");
 
+    health.set_service_state(ServiceState::ShutdownRequested);
+    heartbeat_handle.abort();
     poller_handle.abort();
     system.cancel_orders(InstrumentFilter::None);
     system.close_positions(InstrumentFilter::None);
@@ -1158,17 +1750,29 @@ async fn run_bybit_kline_poller(
     market_tx: mpsc::UnboundedSender<MarketEvent<InstrumentIndex, DataKind>>,
     poll_interval: Duration,
     mut sent: HashMap<DateTime<Utc>, CandleFingerprint>,
+    market_base_url: String,
+    health: SharedHealth,
+    protection: SharedProtection,
+    market_stale_error_threshold: u64,
 ) -> Result<(), BoxError> {
     loop {
-        let bars = match fetch_recent_bars(&client, 3).await {
+        let bars = match fetch_recent_bars(&client, &market_base_url, 3).await {
             Ok(bars) => bars,
             Err(error) => {
+                health.mark_market_poll_error();
+                if let Ok(guard) = health.inner.lock() {
+                    if guard.consecutive_market_poll_errors >= market_stale_error_threshold {
+                        protection.activate(ProtectionReason::MarketDataStale);
+                    }
+                }
                 warn!(?error, "Bybit public poll iteration failed");
                 tokio::time::sleep(poll_interval).await;
                 continue;
             }
         };
         let observed_at = Utc::now();
+        health.mark_market_poll_ok(observed_at);
+        protection.clear(ProtectionReason::MarketDataStale);
         let mut retain = HashMap::with_capacity(bars.len());
 
         for bar in bars {
@@ -1248,10 +1852,12 @@ fn instrument_config(rules: &TradingRules, execution_mode: ExecutionMode) -> Ins
             // Barter's current MockExecution supports Spot only, so mock paper mode uses a
             // spot-kind shim while still consuming Bybit linear ETHUSDT prices.
             ExecutionMode::Mock => InstrumentKind::Spot,
-            ExecutionMode::BybitTestnet => InstrumentKind::Perpetual(PerpetualContract {
+            ExecutionMode::BybitTestnet | ExecutionMode::BybitDemo | ExecutionMode::BybitLive => {
+                InstrumentKind::Perpetual(PerpetualContract {
                 contract_size: Decimal::ONE,
                 settlement_asset: AssetNameExchange::new("USDT"),
-            }),
+                })
+            }
         },
         spec: Some(InstrumentSpec {
             price: InstrumentSpecPrice {
@@ -1390,11 +1996,15 @@ fn decimal_to_f64(value: Decimal) -> Result<f64, BoxError> {
         .ok_or_else(|| std::io::Error::other("failed to convert Decimal to f64").into())
 }
 
-async fn fetch_bootstrap(client: &Client, limit: usize) -> Result<BootstrapData, BoxError> {
+async fn fetch_bootstrap(
+    client: &Client,
+    market_base_url: &str,
+    limit: usize,
+) -> Result<BootstrapData, BoxError> {
     let startup_time = Utc::now();
-    let rules = fetch_trading_rules(client).await?;
+    let rules = fetch_trading_rules(client, market_base_url).await?;
     let history_capacity = limit.max(min_bootstrap_bars());
-    let bars = fetch_recent_bars(client, history_capacity).await?;
+    let bars = fetch_recent_bars(client, market_base_url, history_capacity).await?;
 
     let closed_bars = bars
         .into_iter()
@@ -1409,9 +2019,14 @@ async fn fetch_bootstrap(client: &Client, limit: usize) -> Result<BootstrapData,
     })
 }
 
-async fn fetch_recent_bars(client: &Client, limit: usize) -> Result<Vec<BoBar>, BoxError> {
+async fn fetch_recent_bars(
+    client: &Client,
+    market_base_url: &str,
+    limit: usize,
+) -> Result<Vec<BoBar>, BoxError> {
     let url = format!(
-        "https://api.bybit.com/v5/market/kline?category=linear&symbol={SYMBOL}&interval=15&limit={limit}"
+        "{}/v5/market/kline?category=linear&symbol={SYMBOL}&interval=15&limit={limit}",
+        normalize_base_url(market_base_url)
     );
     let payload: BybitKlineResult = fetch_bybit_public_result(client, url).await?;
 
@@ -1425,9 +2040,11 @@ async fn fetch_recent_bars(client: &Client, limit: usize) -> Result<Vec<BoBar>, 
     Ok(bars)
 }
 
-async fn fetch_trading_rules(client: &Client) -> Result<TradingRules, BoxError> {
-    let url =
-        format!("https://api.bybit.com/v5/market/instruments-info?category=linear&symbol={SYMBOL}");
+async fn fetch_trading_rules(client: &Client, market_base_url: &str) -> Result<TradingRules, BoxError> {
+    let url = format!(
+        "{}/v5/market/instruments-info?category=linear&symbol={SYMBOL}",
+        normalize_base_url(market_base_url)
+    );
     let payload: BybitInstrumentInfoResult = fetch_bybit_public_result(client, url).await?;
 
     let item = payload
@@ -1495,6 +2112,13 @@ fn env_decimal(name: &str, default: Decimal) -> Decimal {
         .unwrap_or(default)
 }
 
+fn env_string(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 fn env_bool(name: &str, default: bool) -> bool {
     std::env::var(name)
         .ok()
@@ -1527,18 +2151,31 @@ fn required_env(name: &str) -> Result<String, BoxError> {
     })
 }
 
-fn bybit_testnet_execution_config_from_env() -> Result<BybitExecutionConfig, BoxError> {
+fn normalize_base_url(url: &str) -> &str {
+    url.trim_end_matches('/')
+}
+
+fn bybit_execution_config_from_env(
+    execution_mode: ExecutionMode,
+    execution_base_url: &str,
+) -> Result<BybitExecutionConfig, BoxError> {
     let api_key = required_env("BYBIT_API_KEY")?;
     let api_secret = required_env("BYBIT_API_SECRET")?;
-    let mut config = BybitExecutionConfig::testnet(api_key, api_secret);
-    let default_account_poll_interval_ms = 5_000;
-
-    if let Ok(value) = std::env::var("BYBIT_BASE_URL") {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            config.base_url = trimmed.to_owned();
+    let mut config = match execution_mode {
+        ExecutionMode::BybitTestnet => BybitExecutionConfig::testnet(api_key, api_secret),
+        ExecutionMode::BybitDemo => BybitExecutionConfig::demo(api_key, api_secret),
+        ExecutionMode::BybitLive => {
+            return Err(std::io::Error::other(
+                "bybit_live mode is reserved in this stage; use bybit_demo for real-order validation",
+            )
+            .into());
         }
-    }
+        ExecutionMode::Mock => {
+            return Err(std::io::Error::other("mock mode does not use Bybit execution config").into());
+        }
+    };
+    let default_account_poll_interval_ms = 5_000;
+    config.base_url = normalize_base_url(execution_base_url).to_owned();
 
     config.account_poll_interval_ms =
         env_u64("BYBIT_ACCOUNT_POLL_MS", default_account_poll_interval_ms);

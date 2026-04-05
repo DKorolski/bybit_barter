@@ -43,6 +43,7 @@ use tracing::warn;
 type HmacSha256 = Hmac<Sha256>;
 
 const DEFAULT_TESTNET_BASE_URL: &str = "https://api-testnet.bybit.com";
+const DEFAULT_DEMO_BASE_URL: &str = "https://api-demo.bybit.com";
 const DEFAULT_RECV_WINDOW_MS: u64 = 5_000;
 const DEFAULT_ACCOUNT_POLL_INTERVAL_MS: u64 = 1_000;
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 7_500;
@@ -68,6 +69,18 @@ impl BybitExecutionConfig {
             api_key: api_key.into(),
             api_secret: api_secret.into(),
             base_url: DEFAULT_TESTNET_BASE_URL.to_owned(),
+            recv_window_ms: DEFAULT_RECV_WINDOW_MS,
+            account_poll_interval_ms: DEFAULT_ACCOUNT_POLL_INTERVAL_MS,
+            request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
+            account_type: BYBIT_ACCOUNT_TYPE_UNIFIED.to_owned(),
+        }
+    }
+
+    pub fn demo(api_key: impl Into<String>, api_secret: impl Into<String>) -> Self {
+        Self {
+            api_key: api_key.into(),
+            api_secret: api_secret.into(),
+            base_url: DEFAULT_DEMO_BASE_URL.to_owned(),
             recv_window_ms: DEFAULT_RECV_WINDOW_MS,
             account_poll_interval_ms: DEFAULT_ACCOUNT_POLL_INTERVAL_MS,
             request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
@@ -783,7 +796,7 @@ impl ExecutionClient for BybitExecution {
     fn new(config: Self::Config) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_millis(config.request_timeout_ms))
-            .user_agent("barter-rs/bybit_testnet_execution")
+            .user_agent("barter-rs/bybit_execution")
             .build()
             .expect("failed to construct Bybit reqwest client");
 
@@ -1308,6 +1321,7 @@ struct BybitOrderEntry {
     order_id: String,
     #[serde(rename = "orderLinkId", default)]
     order_link_id: String,
+    #[serde(rename = "symbol")]
     _symbol: String,
     side: String,
     price: String,

@@ -62,6 +62,10 @@ and back-testing systems. It is made up of several easy-to-use, extensible crate
 ## Examples
 * See [here][barter-examples] for the compilable example including imports.
 * See sub-crates for further examples of each library.
+* Bybit ETHUSDT pre-live demo hardening assets:
+  * `barter/examples/bybit_ethusdt_paper_trade.rs` (supports `ETH_BO_EXECUTION_MODE=bybit_demo`)
+  * `barter/examples/bybit_execution_probe.rs` (auth/snapshot/create/cancel probe)
+  * `.env.demo.example` (ready-to-copy demo env template)
 
 #### Paper Trading With Live Market Data & Mock Execution
 
