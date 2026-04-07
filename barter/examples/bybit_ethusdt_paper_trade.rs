@@ -1068,7 +1068,7 @@ impl BybitBoInstrumentData {
                         session_start = %session.session_start,
                         bar_start = %bar.start_time,
                         trigger_price = %session.buy_stop,
-                        "Long stop was touched, sending paper entry"
+                        "Long stop was touched, sending breakout entry order"
                     );
                     self.journal.record(
                         "entry_signal",
@@ -1095,7 +1095,7 @@ impl BybitBoInstrumentData {
                         session_start = %session.session_start,
                         bar_start = %bar.start_time,
                         trigger_price = %session.sell_stop,
-                        "Short stop was touched, sending paper entry"
+                        "Short stop was touched, sending breakout entry order"
                     );
                     self.journal.record(
                         "entry_signal",
@@ -1136,7 +1136,7 @@ impl BybitBoInstrumentData {
                         session_start = %session.session_start,
                         side = %side,
                         exit_price = %bar.close,
-                        "Session close reached, sending paper exit"
+                        "Session close reached, sending session exit order"
                     );
                     self.journal.record(
                         "exit_signal",
@@ -1207,7 +1207,7 @@ impl BybitBoInstrumentData {
             warn!(
                 session_start = %current_session_start,
                 bars = lookback.len(),
-                "Paper bootstrap cannot recover current session because lookback is incomplete"
+                "Bootstrap cannot recover current session because lookback is incomplete"
             );
             return;
         }
@@ -1245,7 +1245,7 @@ impl BybitBoInstrumentData {
                 info!(
                     session_start = %current_session_start,
                     bar_start = %bar.start_time,
-                    "Paper bootstrap skipped current session because an ambiguous trigger already happened"
+                    "Bootstrap skipped current session because an ambiguous trigger already happened"
                 );
                 self.last_completed_session_start = current_session_start;
                 return;
@@ -1256,7 +1256,7 @@ impl BybitBoInstrumentData {
                     session_start = %current_session_start,
                     bar_start = %bar.start_time,
                     side = if hit_buy { "long" } else { "short" },
-                    "Paper bootstrap skipped current session because breakout already happened before startup"
+                    "Bootstrap skipped current session because breakout already happened before startup"
                 );
                 self.last_completed_session_start = current_session_start;
                 return;
@@ -1338,7 +1338,7 @@ impl<ExchangeKey, AssetKey, InstrumentKey>
                             session_start = %session.session_start,
                             side = %side,
                             fill_price = %trade.price,
-                            "Paper entry filled"
+                            "Entry filled"
                         );
                         self.journal.record(
                             "entry_fill",
@@ -1356,7 +1356,7 @@ impl<ExchangeKey, AssetKey, InstrumentKey>
                             session_start = %session.session_start,
                             side = %side,
                             fill_price = %trade.price,
-                            "Paper exit filled"
+                            "Exit filled"
                         );
                         self.journal.record(
                             "exit_fill",
@@ -1892,7 +1892,7 @@ async fn main() -> Result<(), BoxError> {
     );
 
     signal::ctrl_c().await?;
-    info!("Ctrl+C received, shutting down paper-trade system");
+    info!("Ctrl+C received, shutting down ETHUSDT BO system");
 
     health.set_service_state(ServiceState::ShutdownRequested);
     heartbeat_handle.abort();

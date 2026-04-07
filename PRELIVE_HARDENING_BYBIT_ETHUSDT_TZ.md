@@ -152,6 +152,12 @@ Default для demo soak и supervised live micro:
 - для demo/live используется только `PreliveBlockIfNotFlat`;
 - для CI используется `StrictFlatFailFast`.
 
+### 4.4 Текущее состояние реализации (vs §4.2)
+
+На этапе pre-live demo soak в `bybit_ethusdt_paper_trade` значение `StartupProfile` читается из env и попадает в `health_heartbeat_v1`, но **полная семантика `PreliveBlockIfNotFlat` из §4.2** (подняться, snapshot, `MANUAL_INTERVENTION_REQUIRED`, без новых входов — без аварийного завершения процесса) в example **ещё не реализована**.
+
+Отдельно: в `barter-execution` при `account_snapshot` для Bybit вызывается `detect_live_state_conflict()` — при активных ордерах или ненулевой позиции возвращается **ошибка** (fail-fast), а не controlled degraded mode. Поведение адаптера **не эквивалентно** §4.2 и остаётся риском при **restart mid-position** и блокером выравнивания перед supervised live micro, пока не согласованы профиль, адаптер и (после PR3) `runtime_state.json`.
+
 ## 5. Session lifecycle source of truth (authoritative)
 
 Session lifecycle dedup/restart correctness подтверждается только относительно persisted `runtime_state.json`; journal используется как audit trail и не является restore source.
@@ -643,4 +649,38 @@ Acceptance:
 - validation pack;
 - soak scripts;
 - operator runbook.
+
+## 12. Полевые наблюдения и валидация на поле
+
+### 12.1 Field validation gates (demo / soak)
+
+**Подтверждение demo entry** — только при согласованности минимум трёх источников: structured stdout / `journalctl` (события стратегии и исполнения), append-only `journal.jsonl` (`entry_signal`, `entry_fill`, side/price), Bybit demo UI и/или снимок account/orders на бирже.
+
+**Подтверждение demo exit:** после `exit_fill` в `journal.jsonl` ожидается **flat** account по UI/снимку (нет открытой позиции по инструменту).
+
+**`retCode=10006` (rate limit):** отдельный эпизод на supervised demo не обязан автоматически обнулять Soak B, но до внедрения PR2b (adaptive throttling, заголовки `X-Bapi-Limit`, `X-Bapi-Limit-Status`, `X-Bapi-Limit-Reset-Timestamp`) каждый такой случай фиксируется в soak-отчёте как **release blocker class B** для live micro.
+
+**Контур market data:** пока публичные свечи идут через **REST polling**, успешный Soak B подтверждает связку strategy + execution, но **не закрывает** целевой upgrade на public kline WS с `confirm=true` (см. §2).
+
+Классификация итога сессии (для append-only записи): **PASS-A** (arm → entry → exit → flat, без rejected и дублей), **PASS-B** (штатный retry path к flat), **CONDITIONAL** (flat достигнут, но были деградации data/execution), **FAIL** (не закрылось, manual intervention, рассинхрон journal vs UI).
+
+### 12.2 Полевые наблюдения (append-only)
+
+Формат: дата UTC, окружение, факты из `journal.jsonl` + краткий вывод. Не включать секреты и ключи.
+
+### 2026-04-07 — VPS `bybit_demo`, supervised (нормальная BO-логика, smoke выкл.)
+
+**Контекст:** `ETH_BO_EXECUTION_MODE=bybit_demo`, торговля включена, отдельный systemd unit на VPS; ранее отработал опциональный smoke 06:00 UTC (отдельные события `smoke_*` в том же файле).
+
+**Сессия 15:00 UTC (ETHUSDT BO):**
+
+| Событие (jsonl `event`) | `ts_utc` (примерно) | Комментарий |
+|-------------------------|---------------------|-------------|
+| `session_armed` | 2026-04-07T15:00:06Z | `open_level=2068.54`, `buy_stop=2079.6290`, `sell_stop=2057.4510` |
+| `entry_signal` | 2026-04-07T15:26:08Z | Бар пробоя `bar_start_utc=2026-04-07T15:15:00Z`, `side=buy`, `price=2079.6290` (совпадает с buy_stop) |
+| `entry_fill` | 2026-04-07T15:26:13Z | `side=buy`, fill `2079.26` (~5 с после сигнала) |
+
+**Вывод:** полный путь «arm → сигнал на 15m баре после открытия сессии → demo entry fill» на живом demo подтверждён журналом на сервере.
+
+**Follow-up для оператора:** проверить по тому же `journal.jsonl` и UI Bybit demo появление `exit_signal` / `exit_fill` (или открытую позицию), и отсутствие `rejected` / аномальных ретраев в `journalctl` за окно выхода.
 
