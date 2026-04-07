@@ -94,6 +94,9 @@ const DEFAULT_HEALTH_HEARTBEAT_SECS: u64 = 30;
 const DEFAULT_MARKET_STALE_ERROR_THRESHOLD: u64 = 3;
 const DEFAULT_EXIT_RETRY_MAX_ATTEMPTS: u32 = 3;
 const DEFAULT_EXIT_RETRY_BASE_BACKOFF_MS: u64 = 1_000;
+const DEFAULT_SMOKE_ENTRY_HOUR_UTC: u32 = 6;
+const DEFAULT_SMOKE_ENTRY_MINUTE_UTC: u32 = 0;
+const DEFAULT_SMOKE_EXIT_AFTER_MINUTES: i64 = 2;
 const MOCK_FEE_FRACTION: Decimal = dec!(0.0004);
 const RISK_FREE_RETURN: Decimal = dec!(0.05);
 const BYBIT_TESTNET_BASE_URL: &str = "https://api-testnet.bybit.com";
@@ -499,6 +502,15 @@ struct ExampleConfig {
     market_stale_error_threshold: u64,
     exit_retry_max_attempts: u32,
     exit_retry_base_backoff: Duration,
+    smoke_test: Option<SmokeTestConfig>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SmokeTestConfig {
+    entry_hour_utc: u32,
+    entry_minute_utc: u32,
+    exit_after_minutes: i64,
+    side: Side,
 }
 
 #[derive(Debug, Clone)]
@@ -569,6 +581,42 @@ impl ExampleConfig {
                 "ETH_BO_EXIT_RETRY_BASE_BACKOFF_MS",
                 DEFAULT_EXIT_RETRY_BASE_BACKOFF_MS,
             )),
+            smoke_test: SmokeTestConfig::from_env(),
+        })
+    }
+}
+
+impl SmokeTestConfig {
+    fn from_env() -> Option<Self> {
+        if !env_bool("ETH_BO_SMOKE_TEST_ENABLED", false) {
+            return None;
+        }
+
+        let side = match std::env::var("ETH_BO_SMOKE_SIDE")
+            .unwrap_or_else(|_| "buy".to_owned())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "buy" | "long" => Side::Buy,
+            "sell" | "short" => Side::Sell,
+            _ => Side::Buy,
+        };
+
+        Some(Self {
+            entry_hour_utc: env_u64("ETH_BO_SMOKE_ENTRY_HOUR_UTC", u64::from(DEFAULT_SMOKE_ENTRY_HOUR_UTC))
+                .min(23) as u32,
+            entry_minute_utc: env_u64(
+                "ETH_BO_SMOKE_ENTRY_MINUTE_UTC",
+                u64::from(DEFAULT_SMOKE_ENTRY_MINUTE_UTC),
+            )
+            .min(59) as u32,
+            exit_after_minutes: env_i64(
+                "ETH_BO_SMOKE_EXIT_AFTER_MINUTES",
+                DEFAULT_SMOKE_EXIT_AFTER_MINUTES,
+            )
+            .max(1),
+            side,
         })
     }
 }
@@ -724,6 +772,13 @@ struct BybitBoInstrumentData {
     protection: SharedProtection,
     exit_retry_max_attempts: u32,
     exit_retry_base_backoff: Duration,
+    smoke_runtime: Option<SmokeRuntime>,
+}
+
+#[derive(Debug, Clone)]
+struct SmokeRuntime {
+    config: SmokeTestConfig,
+    last_triggered_session_start: Option<DateTime<Utc>>,
 }
 
 impl BybitBoInstrumentData {
@@ -733,6 +788,7 @@ impl BybitBoInstrumentData {
         protection: SharedProtection,
         exit_retry_max_attempts: u32,
         exit_retry_base_backoff: Duration,
+        smoke_test: Option<SmokeTestConfig>,
     ) -> Self {
         let mut state = Self {
             closed_bars: VecDeque::with_capacity(bootstrap.history_capacity),
@@ -745,6 +801,10 @@ impl BybitBoInstrumentData {
             protection,
             exit_retry_max_attempts,
             exit_retry_base_backoff,
+            smoke_runtime: smoke_test.map(|config| SmokeRuntime {
+                config,
+                last_triggered_session_start: None,
+            }),
         };
 
         for bar in bootstrap.closed_bars {
@@ -752,7 +812,9 @@ impl BybitBoInstrumentData {
             state.record_closed_bar(bar);
         }
 
-        state.recover_session_state_from_history(bootstrap.startup_time);
+        if state.smoke_runtime.is_none() {
+            state.recover_session_state_from_history(bootstrap.startup_time);
+        }
         state
     }
 
@@ -763,12 +825,96 @@ impl BybitBoInstrumentData {
 
         self.last_price = Some(bar.close);
         self.retry_exit_if_due(event_time, &bar);
-        self.maybe_arm_session(&bar);
-        self.maybe_process_session_bar(&bar, event_time >= bar.close_time);
+        if self.smoke_runtime.is_some() {
+            self.maybe_process_smoke_window(event_time, &bar);
+        } else {
+            self.maybe_arm_session(&bar);
+            self.maybe_process_session_bar(&bar, event_time >= bar.close_time);
+        }
 
         if event_time >= bar.close_time {
             self.record_closed_bar(bar);
         }
+    }
+
+    fn maybe_process_smoke_window(&mut self, event_time: DateTime<Utc>, bar: &BoBar) {
+        let Some(runtime) = self.smoke_runtime.as_mut() else {
+            return;
+        };
+        let session_start = Utc
+            .with_ymd_and_hms(
+                event_time.year(),
+                event_time.month(),
+                event_time.day(),
+                runtime.config.entry_hour_utc,
+                runtime.config.entry_minute_utc,
+                0,
+            )
+            .single()
+            .expect("valid smoke UTC datetime");
+        let session_end = session_start + ChronoDuration::minutes(runtime.config.exit_after_minutes);
+        let smoke_entry_bar_end = session_start + ChronoDuration::minutes(BAR_INTERVAL_MINUTES);
+
+        if event_time < session_start || runtime.last_triggered_session_start == Some(session_start) {
+            if let Some(active) = self.active_session.as_mut() {
+                if matches!(active.phase, SessionPhase::InPosition { .. }) && event_time >= active.session_end {
+                    let side = match active.phase {
+                        SessionPhase::InPosition { side } => side,
+                        _ => return,
+                    };
+                    self.journal.record(
+                        "smoke_exit_signal",
+                        Some(active.session_start),
+                        Some(bar.start_time),
+                        Some(side),
+                        Some(bar.close),
+                        None,
+                        Some("forced_time_exit".to_owned()),
+                    );
+                    self.pending_action = Some(PendingAction::Exit { price: bar.close });
+                    active.phase = SessionPhase::ExitPending { side };
+                }
+            }
+            return;
+        }
+
+        if bar.start_time < session_start || bar.start_time >= smoke_entry_bar_end {
+            return;
+        }
+
+        if self.active_session.is_some() {
+            return;
+        }
+        runtime.last_triggered_session_start = Some(session_start);
+        let side = runtime.config.side;
+
+        self.journal.record(
+            "smoke_entry_signal",
+            Some(session_start),
+            Some(bar.start_time),
+            Some(side),
+            Some(bar.close),
+            None,
+            Some(format!(
+                "smoke_entry_at={} smoke_exit_after_minutes={}",
+                session_start, runtime.config.exit_after_minutes
+            )),
+        );
+
+        self.active_session = Some(SessionRuntime {
+            session_start,
+            session_end,
+            buy_stop: bar.close,
+            sell_stop: bar.close,
+            phase: SessionPhase::EntryPending { side },
+            exit_retry_attempts: 0,
+            next_exit_retry_after: None,
+        });
+
+        self.pending_action = Some(match side {
+            Side::Buy => PendingAction::EnterLong { price: bar.close },
+            Side::Sell => PendingAction::EnterShort { price: bar.close },
+        });
     }
 
     fn maybe_arm_session(&mut self, bar: &BoBar) {
@@ -1664,6 +1810,7 @@ async fn main() -> Result<(), BoxError> {
             let protection = protection.clone();
             let exit_retry_max_attempts = example.exit_retry_max_attempts;
             let exit_retry_base_backoff = example.exit_retry_base_backoff;
+            let smoke_test = example.smoke_test;
             move |_| {
                 BybitBoInstrumentData::new(
                     bootstrap.clone(),
@@ -1671,6 +1818,7 @@ async fn main() -> Result<(), BoxError> {
                     protection.clone(),
                     exit_retry_max_attempts,
                     exit_retry_base_backoff,
+                    smoke_test,
                 )
             }
         },
@@ -1722,6 +1870,23 @@ async fn main() -> Result<(), BoxError> {
         market_stale_error_threshold = example.market_stale_error_threshold,
         exit_retry_max_attempts = example.exit_retry_max_attempts,
         exit_retry_base_backoff_ms = example.exit_retry_base_backoff.as_millis(),
+        smoke_test_enabled = example.smoke_test.is_some(),
+        smoke_entry_hour_utc = example
+            .smoke_test
+            .map(|cfg| cfg.entry_hour_utc)
+            .unwrap_or_default(),
+        smoke_entry_minute_utc = example
+            .smoke_test
+            .map(|cfg| cfg.entry_minute_utc)
+            .unwrap_or_default(),
+        smoke_exit_after_minutes = example
+            .smoke_test
+            .map(|cfg| cfg.exit_after_minutes)
+            .unwrap_or_default(),
+        smoke_side = %example
+            .smoke_test
+            .map(|cfg| side_label(cfg.side))
+            .unwrap_or("n/a"),
         journal_path = %journal.path().display(),
         "ETHUSDT BO system is running. Press Ctrl+C to stop."
     );
@@ -2135,6 +2300,13 @@ fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn env_i64(name: &str, default: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
         .unwrap_or(default)
 }
 
